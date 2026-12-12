@@ -261,7 +261,10 @@ pub(crate) fn parse_start_of_frame<T: ZByteReaderTrait>(
     // set number of components
     img.info.components = num_components;
 
-    let mut components = Vec::with_capacity(num_components as usize);
+    // photo-gallery: in the vector and buffers of the components before (upstream: new ones).
+    img.recycle_components();
+    let mut components = core::mem::take(&mut img.scratch.components);
+    components.reserve(num_components as usize);
     let mut temp = [0; 3];
 
     for pos in 0..num_components {
@@ -269,7 +272,13 @@ pub(crate) fn parse_start_of_frame<T: ZByteReaderTrait>(
         img.stream.read_exact_bytes(&mut temp)?;
 
         // create a component.
-        let component = Components::from(temp, pos)?;
+        let buffers = img
+            .scratch
+            .buffers
+            .get_mut(usize::from(pos))
+            .map(core::mem::take)
+            .unwrap_or_default();
+        let component = Components::from(temp, pos, buffers)?;
 
         components.push(component);
     }
@@ -462,9 +471,12 @@ pub(crate) fn parse_app13<T: ZByteReaderTrait>(
         decoder.stream.skip(IPTC_PREFIX.len())?;
         length -= IPTC_PREFIX.len();
 
-        let iptc_bytes = decoder.stream.peek_at(0, length)?.to_vec();
+        let iptc_bytes = decoder.stream.peek_at(0, length)?;
 
-        decoder.info.iptc_data = Some(iptc_bytes);
+        // photo-gallery: checked, not kept, when skipped (`JpegDecoder::set_skip_metadata`).
+        if !decoder.skip_metadata {
+            decoder.info.iptc_data = Some(iptc_bytes.to_vec());
+        }
     }
 
     decoder.stream.skip(length)?;
@@ -550,17 +562,23 @@ pub(crate) fn parse_app1<T: ZByteReaderTrait>(
         decoder.stream.skip(6)?;
         length -= 6;
 
-        let exif_bytes = decoder.stream.peek_at(0, length)?.to_vec();
+        let exif_bytes = decoder.stream.peek_at(0, length)?;
 
-        decoder.info.exif_data = Some(exif_bytes);
+        // photo-gallery: checked, not kept, when skipped.
+        if !decoder.skip_metadata {
+            decoder.info.exif_data = Some(exif_bytes.to_vec());
+        }
     } else if length > XMP_NAMESPACE_PREFIX.len()
         && decoder.stream.peek_at(0, XMP_NAMESPACE_PREFIX.len())? == XMP_NAMESPACE_PREFIX
     {
         trace!("XMP Data Present");
         decoder.stream.skip(XMP_NAMESPACE_PREFIX.len())?;
         length -= XMP_NAMESPACE_PREFIX.len();
-        let xmp_data = decoder.stream.peek_at(0, length)?.to_vec();
-        decoder.info.xmp_data = Some(xmp_data);
+        let xmp_data = decoder.stream.peek_at(0, length)?;
+        // photo-gallery: checked, not kept, when skipped.
+        if !decoder.skip_metadata {
+            decoder.info.xmp_data = Some(xmp_data.to_vec());
+        }
     } else if length > EXTENDED_XMP_NAMESPACE_PREFIX.len()
         && decoder.stream.peek_at(0, EXTENDED_XMP_NAMESPACE_PREFIX.len())?
             == EXTENDED_XMP_NAMESPACE_PREFIX
@@ -574,7 +592,9 @@ pub(crate) fn parse_app1<T: ZByteReaderTrait>(
         }
 
         let header = decoder.stream.peek_at(0, EXTENDED_XMP_HEADER_SIZE)?;
-        let guid = header[0..EXTENDED_XMP_GUID_SIZE].to_vec();
+        // photo-gallery: checked, not kept, when skipped.
+        let keep = !decoder.skip_metadata;
+        let guid = if keep { header[0..EXTENDED_XMP_GUID_SIZE].to_vec() } else { Vec::new() };
 
         let total_size_start = EXTENDED_XMP_GUID_SIZE;
         let total_size_end = total_size_start + EXTENDED_XMP_TOTAL_SIZE_SIZE;
@@ -587,10 +607,12 @@ pub(crate) fn parse_app1<T: ZByteReaderTrait>(
 
         let data = decoder
             .stream
-            .peek_at(EXTENDED_XMP_HEADER_SIZE, length - EXTENDED_XMP_HEADER_SIZE)?
-            .to_vec();
+            .peek_at(EXTENDED_XMP_HEADER_SIZE, length - EXTENDED_XMP_HEADER_SIZE)?;
 
-        decoder.extended_xmp_segments.push(ExtendedXmpSegment { offset, total_size, guid, data });
+        if keep {
+            let data = data.to_vec();
+            decoder.extended_xmp_segments.push(ExtendedXmpSegment { offset, total_size, guid, data });
+        }
     } else {
         warn!("Unknown format for APP1 tag, skipping");
     }
@@ -623,14 +645,17 @@ pub(crate) fn parse_app2<T: ZByteReaderTrait>(
         // deduct the two bytes we read above
         length -= 2;
 
-        let data = decoder.stream.peek_at(0, length)?.to_vec();
+        let data = decoder.stream.peek_at(0, length)?;
 
-        let icc_chunk = ICCChunk {
-            seq_no,
-            num_markers,
-            data
-        };
-        decoder.icc_data.push(icc_chunk);
+        // photo-gallery: checked, not kept, when skipped.
+        if !decoder.skip_metadata {
+            let icc_chunk = ICCChunk {
+                seq_no,
+                num_markers,
+                data: data.to_vec()
+            };
+            decoder.icc_data.push(icc_chunk);
+        }
     } else if length > HDR_META.len() && decoder.stream.peek_at(0, HDR_META.len())? == HDR_META {
         length = length.saturating_sub(HDR_META.len());
         decoder.stream.skip(HDR_META.len())?;
@@ -645,20 +670,26 @@ pub(crate) fn parse_app2<T: ZByteReaderTrait>(
                 let _ = decoder.stream.get_u16_be();
                 let _ = decoder.stream.get_u16_be();
                 length -= 4;
-                decoder
-                    .info
-                    .gain_map_info
-                    .push(GainMapInfo { data: Vec::new() });
+                // photo-gallery: not kept when skipped.
+                if !decoder.skip_metadata {
+                    decoder
+                        .info
+                        .gain_map_info
+                        .push(GainMapInfo { data: Vec::new() });
+                }
             }
             n if n > 4 => {
                 // If there is perhaps useful gain map info
                 // we'll read this until end
                 // https://github.com/google/libultrahdr/blob/bf2aa439eea9ad5da483003fa44182f990f74091/lib/src/jpegr.cpp#L1323
-                let data = decoder.stream.peek_at(0, length)?.to_vec();
-                length -= data.len();
-                decoder.stream.skip(data.len())?;
-
-                decoder.info.gain_map_info.push(GainMapInfo { data });
+                let data_len = decoder.stream.peek_at(0, length)?.len();
+                // photo-gallery: checked, not kept, when skipped.
+                if !decoder.skip_metadata {
+                    let data = decoder.stream.peek_at(0, length)?.to_vec();
+                    decoder.info.gain_map_info.push(GainMapInfo { data });
+                }
+                length -= data_len;
+                decoder.stream.skip(data_len)?;
             }
             _ => {}
         }
@@ -671,10 +702,13 @@ pub(crate) fn parse_app2<T: ZByteReaderTrait>(
         // https://github.com/google/libultrahdr/blob/bf2aa439eea9ad5da483003fa44182f990f74091/lib/include/ultrahdr/multipictureformat.h#L50
         // https://github.com/google/libultrahdr/blob/bf2aa439eea9ad5da483003fa44182f990f74091/lib/src/multipictureformat.cpp#L36
         // More info https://www.cipa.jp/std/documents/e/DC-X007-KEY_E.pdf
-        let data = decoder.stream.peek_at(0, length)?.to_vec();
-        length -= data.len();
-        decoder.stream.skip(data.len())?;
-        decoder.info.multi_picture_information = Some(data);
+        let data_len = decoder.stream.peek_at(0, length)?.len();
+        // photo-gallery: checked, not kept, when skipped.
+        if !decoder.skip_metadata {
+            decoder.info.multi_picture_information = Some(decoder.stream.peek_at(0, length)?.to_vec());
+        }
+        length -= data_len;
+        decoder.stream.skip(data_len)?;
     }
 
     decoder.stream.skip(length)?;

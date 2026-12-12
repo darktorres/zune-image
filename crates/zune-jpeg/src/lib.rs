@@ -163,14 +163,15 @@
 #![cfg_attr(not(any(feature = "x86", feature = "neon")), forbid(unsafe_code))]
 #![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(feature = "portable_simd", feature(portable_simd))]
-#![macro_use]
+// photo-gallery: a crate-level `#![macro_use]` removed (rustc ignores it, with a warning).
 extern crate alloc;
 extern crate core;
 
 pub use zune_core;
 
 pub use crate::components::SampleRatios;
-pub use crate::decoder::{ImageInfo, JpegDecoder};
+// photo-gallery: `Scratch` exported.
+pub use crate::decoder::{ImageInfo, JpegDecoder, Scratch};
 pub use crate::marker::Marker;
 mod bitstream;
 mod color_convert;
@@ -192,3 +193,6 @@ mod unsafe_utils_avx2;
 mod unsafe_utils_neon;
 mod upsampler;
 mod worker;
+// photo-gallery: decoders in a kept `Scratch` against new ones.
+#[cfg(test)]
+mod photo_gallery;

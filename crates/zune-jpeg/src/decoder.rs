@@ -19,7 +19,7 @@ use zune_core::log::{error, trace, warn};
 use zune_core::options::DecoderOptions;
 
 use crate::color_convert::choose_ycbcr_to_rgb_convert_func;
-use crate::components::{Components, SampleRatios};
+use crate::components::{trim, ComponentBuffers, Components, SampleRatios};
 use crate::errors::{DecodeErrors, UnsupportedSchemes};
 use crate::headers::{
     parse_app1, parse_app13, parse_app14, parse_app2, parse_dqt, parse_huffman, parse_sos,
@@ -75,6 +75,30 @@ pub(crate) struct ICCChunk {
     pub(crate) seq_no:      u8,
     pub(crate) num_markers: u8,
     pub(crate) data:        Vec<u8>
+}
+
+/// photo-gallery: what a decoder allocates for an image (its components and their rows, the coefficients of a
+/// multi-scan image, the upsampling rows), kept to decode the next one in: [`JpegDecoder::new_with_scratch`] and
+/// [`JpegDecoder::into_scratch`]. Upstream made all of them anew for each image.
+#[derive(Default)]
+pub struct Scratch {
+    pub(crate) components: Vec<Components>,
+    pub(crate) buffers: [ComponentBuffers; MAX_COMPONENTS],
+    pub(crate) coefficients: [Vec<i16>; MAX_COMPONENTS],
+    pub(crate) upsample: Vec<i16>,
+}
+
+impl Scratch {
+    /// Frees the buffers that hold more than `bytes` each (after an image far larger than the rest).
+    pub fn trim(&mut self, bytes: usize) {
+        for b in &mut self.buffers {
+            b.trim(bytes);
+        }
+        for v in &mut self.coefficients {
+            trim(v, bytes);
+        }
+        trim(&mut self.upsample, bytes);
+    }
 }
 
 /// A JPEG Decoder Instance.
@@ -157,6 +181,10 @@ pub struct JpegDecoder<T> {
     pub(crate) coeff:    usize, // Solves some weird bug :)
     /// Extended XMP segments
     pub(crate) extended_xmp_segments: Vec<ExtendedXmpSegment>,
+    /// photo-gallery: the buffers of the image before, to decode this one in (`Scratch`).
+    pub(crate) scratch: Scratch,
+    /// photo-gallery: see `Self::set_skip_metadata`.
+    pub(crate) skip_metadata: bool,
 }
 
 impl<T> JpegDecoder<T>
@@ -203,8 +231,47 @@ where
             is_mjpeg:          false,
             coeff:             1,
             extended_xmp_segments: vec![],
+            scratch: Scratch::default(),
+            skip_metadata: false,
         }
     }
+
+    /// photo-gallery: [`Self::new_with_options`], decoding in the buffers of an earlier decoder
+    /// ([`Self::into_scratch`]). They are emptied before use, so they decode as new ones.
+    #[must_use]
+    pub fn new_with_scratch(buf: T, options: DecoderOptions, scratch: Scratch) -> JpegDecoder<T> {
+        let mut decoder = JpegDecoder::default(options, buf);
+        decoder.scratch = scratch;
+        decoder
+    }
+
+    /// photo-gallery: the decoder's buffers, for [`Self::new_with_scratch`].
+    pub fn into_scratch(mut self) -> Scratch {
+        self.recycle_components();
+        core::mem::take(&mut self.scratch)
+    }
+
+    /// photo-gallery: skip the metadata segments (EXIF, XMP and extended XMP, ICC, IPTC, gain map and MPF data):
+    /// they are checked as upstream checks them, with the same errors, but not copied, and their getters give
+    /// `None`. The default is false. For callers that read a file's metadata themselves.
+    pub fn set_skip_metadata(&mut self, skip: bool) {
+        self.skip_metadata = skip;
+    }
+
+    /// photo-gallery: the components' buffers back into the scratch, the components gone. Their vector is kept
+    /// if it holds more than the scratch's (a new decoder's holds nothing, and would otherwise replace the kept one).
+    pub(crate) fn recycle_components(&mut self) {
+        let mut components = core::mem::take(&mut self.components);
+        for (i, c) in components.drain(..).enumerate() {
+            if let Some(b) = self.scratch.buffers.get_mut(i) {
+                *b = c.into_buffers();
+            }
+        }
+        if components.capacity() > self.scratch.components.capacity() {
+            self.scratch.components = components;
+        }
+    }
+
     /// Decode a buffer already in memory
     ///
     /// The buffer should be a valid jpeg file, perhaps created by the command
@@ -838,11 +905,18 @@ where
         let out_len = core::cmp::min(out.len(), expected_size);
         let out = &mut out[0..out_len];
 
-        if self.is_progressive {
-            self.decode_mcu_ycbcr_progressive(out)
+        // photo-gallery: in the coefficient and upsampling buffers of the image before, given back however the
+        // decode ends.
+        let mut coefficients = core::mem::take(&mut self.scratch.coefficients);
+        let mut upsample = core::mem::take(&mut self.scratch.upsample);
+        let result = if self.is_progressive {
+            self.decode_mcu_ycbcr_progressive(out, &mut coefficients, &mut upsample)
         } else {
-            self.decode_mcu_ycbcr_baseline(out)
-        }
+            self.decode_mcu_ycbcr_baseline(out, &mut coefficients, &mut upsample)
+        };
+        self.scratch.coefficients = coefficients;
+        self.scratch.upsample = upsample;
+        result
     }
 
     /// Read only headers from a jpeg image buffer

@@ -7,7 +7,7 @@
  */
 
 use alloc::vec::Vec;
-use alloc::{format, vec};
+use alloc::format; // photo-gallery: `vec` no longer used
 use core::cmp::min;
 
 use zune_core::bytestream::ZByteReaderTrait;
@@ -16,7 +16,7 @@ use zune_core::colorspace::ColorSpace::Luma;
 use zune_core::log::{error, trace, warn};
 
 use crate::bitstream::BitStream;
-use crate::components::SampleRatios;
+use crate::components::{refill, SampleRatios};
 use crate::decoder::MAX_COMPONENTS;
 use crate::errors::DecodeErrors;
 use crate::marker::Marker;
@@ -85,8 +85,10 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         clippy::cast_possible_truncation
     )]
     #[inline(never)]
+    // photo-gallery: `coefficients` and `upsample_buf`, the buffers of the image before (upstream: new ones).
     pub(crate) fn decode_mcu_ycbcr_baseline(
-        &mut self, pixels: &mut [u8]
+        &mut self, pixels: &mut [u8], coefficients: &mut [Vec<i16>; MAX_COMPONENTS],
+        upsample_buf: &mut Vec<i16>
     ) -> Result<(), DecodeErrors> {
         setup_component_params(self)?;
 
@@ -161,7 +163,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 let len = comp.width_stride * comp.vertical_sample * 8;
 
                 comp.needed = true;
-                comp.raw_coeff = vec![0; len];
+                refill(&mut comp.raw_coeff, len, 0);
             } else {
                 comp.needed = false;
             }
@@ -171,16 +173,19 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         // (upsampled) pixels immediately after each MCU, for convenience we use each row of MCUS.
         // Otherwise, we must first wait until following SOS provide the remaining components.
         let all_components_in_first_scan = usize::from(self.num_scans) == self.components.len();
-        let mut progressive_mcus: [Vec<i16>; 4] = core::array::from_fn(|_| vec![]);
+        let progressive_mcus = coefficients;
+        for mcu in progressive_mcus.iter_mut() {
+            mcu.clear();
+        }
 
         if !all_components_in_first_scan {
-            for (component, mcu) in self.components.iter().zip(&mut progressive_mcus) {
+            for (component, mcu) in self.components.iter().zip(progressive_mcus.iter_mut()) {
                 let len = mcu_width
                     * component.vertical_sample
                     * component.horizontal_sample
                     * mcu_height
                     * 64;
-                *mcu = vec![0; len];
+                refill(mcu, len, 0);
             }
         }
 
@@ -188,7 +193,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
 
         let is_hv = usize::from(self.is_interleaved);
         let upsampler_scratch_size = is_hv * self.components.iter().map(|x| x.width_stride).max().unwrap_or(0) * 8;
-        let mut upsampler_scratch_space = vec![0; upsampler_scratch_size];
+        refill(upsample_buf, upsampler_scratch_size, 0);
 
         'sos: loop {
             trace!(
@@ -217,7 +222,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         i,
                         &mut tmp,
                         &mut stream,
-                        &mut progressive_mcus
+                        &mut *progressive_mcus
                     )?
                 } else {
                     /* NB: (cae). This code was added due to the issue at https://github.com/etemesi254/zune-image/issues/277
@@ -242,7 +247,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         i,
                         &mut tmp,
                         &mut stream,
-                        &mut progressive_mcus
+                        &mut *progressive_mcus
                     )?
                 };
 
@@ -256,7 +261,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                         width,
                         padded_width,
                         &mut pixels_written,
-                        &mut upsampler_scratch_space
+                        &mut upsample_buf[..]
                     )?;
                 }
 
@@ -291,7 +296,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         }
 
         if !all_components_in_first_scan {
-            self.finish_baseline_decoding(&progressive_mcus, mcu_width, pixels)?;
+            self.finish_baseline_decoding(progressive_mcus, mcu_width, pixels, upsample_buf)?;
         }
 
         // it may happen that some images don't have the whole buffer
@@ -325,7 +330,8 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::cast_sign_loss)]
     pub(crate) fn finish_baseline_decoding(
-        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], _mcu_width: usize, pixels: &mut [u8]
+        &mut self, block: &[Vec<i16>; MAX_COMPONENTS], _mcu_width: usize, pixels: &mut [u8],
+        upsample_buf: &mut Vec<i16>
     ) -> Result<(), DecodeErrors> {
         let mcu_height = self.mcu_y;
 
@@ -335,7 +341,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
         let width = usize::from(self.info.width);
         let padded_width = calculate_padded_width(width, self.info.sample_ratio);
 
-        let mut upsampler_scratch_space = vec![0; upsampler_scratch_size];
+        refill(upsample_buf, upsampler_scratch_size, 0);
 
         for (pos, comp) in self.components.iter_mut().enumerate() {
             // Mark only needed components for computing output colors.
@@ -387,7 +393,7 @@ impl<T: ZByteReaderTrait> JpegDecoder<T> {
                 width,
                 padded_width,
                 &mut pixels_written,
-                &mut upsampler_scratch_space
+                &mut upsample_buf[..]
             )?;
         }
 

@@ -12,7 +12,7 @@
 //! The data is extracted from a SOF header.
 
 use alloc::vec::Vec;
-use alloc::{format, vec};
+use alloc::format; // photo-gallery: `vec` no longer used
 
 use zune_core::log::trace;
 
@@ -82,7 +82,8 @@ pub(crate) struct Components {
 impl Components {
     /// Create a new instance from three bytes from the start of frame
     #[inline]
-    pub fn from(a: [u8; 3], pos: u8) -> Result<Components, DecodeErrors> {
+    // photo-gallery: in `buffers`, kept from the image before (upstream: new ones).
+    pub fn from(a: [u8; 3], pos: u8, buffers: ComponentBuffers) -> Result<Components, DecodeErrors> {
         // it's a unique identifier.
         // doesn't have to be ascending
         // see tests/inputs/huge_sof_number
@@ -154,7 +155,7 @@ impl Components {
             vertical_sample,
             horizontal_sample,
             quantization_table_number,
-            first_row_upsample_dest: vec![],
+            first_row_upsample_dest: buffers.first_row_upsample_dest,
             // These two will be set with sof marker
             dc_huff_table: 0,
             ac_huff_table: 0,
@@ -165,10 +166,10 @@ impl Components {
             width_stride: horizontal_sample,
             id: a[0],
             needed: true,
-            raw_coeff: vec![],
-            upsample_dest: vec![],
-            row_up: vec![],
-            row: vec![],
+            raw_coeff: buffers.raw_coeff,
+            upsample_dest: buffers.upsample_dest,
+            row_up: buffers.row_up,
+            row: buffers.row,
             idct_pos: 0,
             x: 0,
             y: 0,
@@ -188,12 +189,67 @@ impl Components {
     /// # Requirements
     ///  - width stride of this element is set for the component.
     pub fn setup_upsample_scanline(&mut self) {
-        self.row = vec![0; self.width_stride * self.vertical_sample];
-        self.row_up = vec![0; self.width_stride * self.vertical_sample];
-        self.first_row_upsample_dest =
-            vec![128; self.vertical_sample * self.width_stride * self.sample_ratio.sample()];
-        self.upsample_dest =
-            vec![0; self.width_stride * self.sample_ratio.sample() * self.fix_an_annoying_bug * 8];
+        // photo-gallery: filled in place (upstream: `vec!`s), the same values.
+        refill(&mut self.row, self.width_stride * self.vertical_sample, 0);
+        refill(&mut self.row_up, self.width_stride * self.vertical_sample, 0);
+        refill(
+            &mut self.first_row_upsample_dest,
+            self.vertical_sample * self.width_stride * self.sample_ratio.sample(),
+            128,
+        );
+        refill(
+            &mut self.upsample_dest,
+            self.width_stride * self.sample_ratio.sample() * self.fix_an_annoying_bug * 8,
+            0,
+        );
+    }
+
+    /// photo-gallery: its buffers, for the next image's component.
+    pub fn into_buffers(self) -> ComponentBuffers {
+        ComponentBuffers {
+            raw_coeff: self.raw_coeff,
+            upsample_dest: self.upsample_dest,
+            row_up: self.row_up,
+            row: self.row,
+            first_row_upsample_dest: self.first_row_upsample_dest,
+        }
+    }
+}
+
+/// photo-gallery: a component's buffers, kept from one image to the next (`Scratch`).
+#[derive(Default)]
+pub(crate) struct ComponentBuffers {
+    raw_coeff: Vec<i16>,
+    upsample_dest: Vec<i16>,
+    row_up: Vec<i16>,
+    row: Vec<i16>,
+    first_row_upsample_dest: Vec<i16>,
+}
+
+impl ComponentBuffers {
+    pub(crate) fn trim(&mut self, bytes: usize) {
+        for v in [
+            &mut self.raw_coeff,
+            &mut self.upsample_dest,
+            &mut self.row_up,
+            &mut self.row,
+            &mut self.first_row_upsample_dest,
+        ] {
+            trim(v, bytes);
+        }
+    }
+}
+
+/// photo-gallery: `*v = vec![value; len]`, in the buffer `v` already has.
+pub(crate) fn refill(v: &mut Vec<i16>, len: usize, value: i16) {
+    v.clear();
+    v.resize(len, value);
+}
+
+/// photo-gallery: frees `v` if it holds more than `bytes`.
+pub(crate) fn trim(v: &mut Vec<i16>, bytes: usize) {
+    if v.capacity() * core::mem::size_of::<i16>() > bytes {
+        *v = Vec::new();
     }
 }
 
