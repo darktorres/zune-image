@@ -24,7 +24,7 @@
 //!  - `no_std`: Enables `#[no_std]` compilation support.
 //!
 //!  - `serde`: Enables serializing of some of the data structures
-//!     present in the crate
+//!    present in the crate
 //!
 //!
 //! # Input/Output
@@ -44,7 +44,8 @@
 //!  
 //!
 #![cfg_attr(not(feature = "std"), no_std)]
-#![macro_use]
+// photo-gallery: a crate-level `#![macro_use]` removed here: rustc ignores it, with a warning that a patched crate
+// shows in every build of the workspace.
 extern crate alloc;
 extern crate core;
 

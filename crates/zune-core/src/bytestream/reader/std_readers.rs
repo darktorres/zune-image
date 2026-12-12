@@ -40,14 +40,14 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
         Ok(())
     }
 
-    #[inline]
-    fn read_const_bytes<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<(), ZByteIoError> {
-        self.read_exact_bytes(buf)
-    }
-
-    fn read_const_bytes_no_error<const N: usize>(&mut self, buf: &mut [u8; N]) {
-        let _ = self.read_const_bytes(buf);
-    }
+    //#[inline]
+    // fn read_const_bytes<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<(), ZByteIoError> {
+    //     self.read_exact_bytes(buf)
+    // }
+    //
+    // fn read_const_bytes_no_error<const N: usize>(&mut self, buf: &mut [u8; N]) {
+    //     let _ = self.read_const_bytes(buf);
+    // }
 
     #[inline(always)]
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, ZByteIoError> {
@@ -76,6 +76,13 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
         Ok(())
     }
 
+    // photo-gallery: from the reader's buffer, which for `ZCursor` is the whole of its source.
+    #[inline(always)]
+    fn peek_buffered(&mut self, offset: usize, num_bytes: usize) -> Option<&[u8]> {
+        let end = offset.checked_add(num_bytes)?;
+        self.fill_buf().ok()?.get(offset..end)
+    }
+
     #[inline(always)]
     fn z_seek(&mut self, from: ZSeekFrom) -> Result<u64, ZByteIoError> {
         self.seek(from.to_std_seek()).map_err(ZByteIoError::from)
@@ -102,7 +109,7 @@ impl<T: io::BufRead + io::Seek> ZByteReaderTrait for T {
 impl<T: AsRef<[u8]>> std::io::Read for ZCursor<T> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.read_bytes_impl(buf)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("{:?}", e)))
+            .map_err(|e| std::io::Error::other(format!("{e:?}")))
     }
 }
 
@@ -131,8 +138,7 @@ impl<T: AsRef<[u8]>> std::io::Seek for ZCursor<T> {
                 self.position = n;
                 Ok(self.position as u64)
             }
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
+            None => Err(std::io::Error::other(
                 "Negative seek"
             ))
         }
